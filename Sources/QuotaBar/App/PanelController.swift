@@ -52,8 +52,12 @@ final class PanelController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async { self?.fitAndPlace() }
         }
 
+        let backdropKind = PanelBackdrop.currentKind
         let panel = QuotaPanelWindow.make()
-        panel.contentView = PanelBackdrop.make(content: hosting)
+        // NSGlassEffectView draws its own rounded glass edge; NSPanel.hasShadow on a borderless
+        // window traces the square window bounds and leaves a dark rectangular outline around the corners.
+        panel.hasShadow = backdropKind != .liquidGlass
+        panel.contentView = PanelBackdrop.make(backdropKind, content: hosting)
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.close(restoreFocus: true) }
         self.panel = panel
