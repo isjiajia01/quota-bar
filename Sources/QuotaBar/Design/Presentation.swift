@@ -35,6 +35,10 @@ struct WindowVM: Sendable, Equatable, Identifiable {
     var unit: String?
     /// Payload credit expiry (not a projection, not the window reset).
     var runsOutAt: Date?
+    /// Parsed window duration (cached once at construction, never re-matched during rendering).
+    var length: TimeInterval?
+    /// Row pair slot derived from `length`.
+    var slot: WindowSlot?
     var level: QuotaLevel { QuotaLevel(remaining: remaining) }
 
     init(name: String, short: String? = nil, remaining: Double?, resetsAt: Date? = nil,
@@ -42,6 +46,9 @@ struct WindowVM: Sendable, Equatable, Identifiable {
         self.name = name; self.short = short ?? Presenter.shortWindowName(name)
         self.remaining = remaining; self.resetsAt = resetsAt
         self.display = display; self.unit = unit; self.runsOutAt = runsOutAt
+        let length = Pace.windowLength(name)
+        self.length = length
+        self.slot = length.flatMap { l in WindowSlot.allCases.first { $0.length == l } }
     }
 
     /// "7.56 / 250 credits used" from `display` + `unit`; nil without `display`.
@@ -106,6 +113,8 @@ struct AccountVM: Sendable, Equatable, Identifiable {
     var showsPlan: Bool
     var binding: WindowVM?
     var windows: [WindowVM]
+    /// Precomputed 5h/7d row lines (or single binding fallback) so `AccountRow.body` never recomputes them.
+    var rowLines: [RowWindowLine]
     var until: Date?
     var resetCredits: Int
     var resetCreditsUntil: Date?
@@ -199,6 +208,7 @@ enum Presenter {
             showsPlan: a.plan != nil && a.plan != commonPlan,
             binding: binding,
             windows: windows,
+            rowLines: computeRowLines(windows: windows, binding: binding),
             until: a.until,
             resetCredits: a.resets?.count ?? 0,
             resetCreditsUntil: a.resets?.until,
@@ -249,17 +259,20 @@ enum Presenter {
     /// The slot a window belongs to, from its parsed length ("Gemini · 5 hours" → 5h).
     /// nil for anything else: credits, month, model pools.
     static func slot(of window: WindowVM) -> WindowSlot? {
-        guard let length = Pace.windowLength(window.name) else { return nil }
-        return WindowSlot.allCases.first { $0.length == length }
+        window.slot
     }
 
     /// A row's window lines: 5h above 7d, each slot kept even when the account does not report it,
     /// so bars, percents and labels line up down the card. An account with neither slot keeps the
     /// single-line layout of its binding window.
     static func rowLines(for account: AccountVM) -> [RowWindowLine] {
-        let slotted = account.windows.compactMap { window in slot(of: window).map { ($0, window) } }
+        account.rowLines
+    }
+
+    private static func computeRowLines(windows: [WindowVM], binding: WindowVM?) -> [RowWindowLine] {
+        let slotted = windows.compactMap { window in window.slot.map { ($0, window) } }
         guard !slotted.isEmpty else {
-            guard let binding = account.binding else { return [] }
+            guard let binding else { return [] }
             return [RowWindowLine(slot: nil, label: binding.short, window: binding, isTightest: true)]
         }
         var lines = WindowSlot.allCases.map { slot in
@@ -335,8 +348,13 @@ enum Presenter {
 
     private static func mostCommon(_ values: [String]) -> String? {
         var counts: [String: Int] = [:]
-        for v in values { counts[v, default: 0] += 1 }
-        return values.first { counts[$0] == counts.values.max() }
+        var bestCount = 0
+        for v in values {
+            let c = counts[v, default: 0] + 1
+            counts[v] = c
+            if c > bestCount { bestCount = c }
+        }
+        return values.first { counts[$0] == bestCount }
     }
 }
 
@@ -359,7 +377,7 @@ enum Pace {
     /// Share of the window's time already gone at `date`: 1 − (resetsAt − date) / length.
     /// nil when the length is unknown, `resetsAt` is missing, or the result falls outside 0…1.
     static func elapsed(_ w: WindowVM, at date: Date) -> Double? {
-        guard let length = windowLength(w.name), let reset = w.resetsAt else { return nil }
+        guard let length = w.length, let reset = w.resetsAt else { return nil }
         let e = 1 - reset.timeIntervalSince(date) / length
         return (0...1).contains(e) ? e : nil
     }
@@ -375,12 +393,13 @@ enum Pace {
     /// projected time falls before the window resets. A fact about the trend, never advice.
     static func projectedRunOut(_ w: WindowVM, readAt: Date?, now: Date) -> Date? {
         let at = readAt ?? now
-        guard let r = w.remaining, r > 0, let reset = w.resetsAt, let length = windowLength(w.name),
-              let e = elapsed(w, at: at), e >= QuotaRules.projectionMinElapsed,
-              let pace = ratio(w, at: at), pace > 1 else { return nil }
-        let usedFraction = (100 - min(100, r)) / 100
+        guard let r = w.remaining, r > 0, let reset = w.resetsAt, let length = w.length,
+              let e = elapsed(w, at: at), e >= QuotaRules.projectionMinElapsed else { return nil }
+        let clamped = min(100, r)
+        let usedFraction = (100 - clamped) / 100
+        guard usedFraction / e > 1 else { return nil }
         let perSecond = usedFraction / (e * length)
-        let out = at.addingTimeInterval((min(100, r) / 100) / perSecond)
+        let out = at.addingTimeInterval((clamped / 100) / perSecond)
         let lead = reset.timeIntervalSince(out) / length
         return lead >= QuotaRules.projectionMinLead && out > now ? out : nil
     }

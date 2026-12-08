@@ -1,4 +1,5 @@
 import SwiftUI
+import Synchronization
 
 /// `.interactive` = live panel (ScrollView, Menu). `.snapshot` = ImageRenderer-safe
 /// stand-ins (AppKit-backed controls render as placeholders offscreen).
@@ -42,27 +43,38 @@ struct UsageBar: View {
     @Environment(\.providerAccent) private var accent
 
     var body: some View {
-        let fraction = max(0, min(1, (remaining ?? 0) / 100))
-        GeometryReader { geo in
-            let w = geo.size.width
-            ZStack(alignment: .leading) {
-                Capsule().fill(Palette.track).frame(height: Metric.barHeight)
-                Capsule()
-                    .fill(QuotaLevel(remaining: remaining).fill(accent: accent))
-                    .frame(width: fraction > 0 ? max(Metric.barHeight, w * fraction) : 0, height: Metric.barHeight)
-                if let elapsed = pace {
-                    let x = w * (1 - elapsed)
-                    Capsule()
-                        .fill(Palette.paceTick)
-                        .frame(width: Metric.paceTickWidth, height: Metric.barHeight + Metric.paceTickOverhang * 2)
-                        .offset(x: min(max(0, x - Metric.paceTickWidth / 2), w - Metric.paceTickWidth))
+        let height = Metric.barHeight + Metric.paceTickOverhang * 2
+        Group {
+            if let width {
+                bar(width: width)
+                    .frame(width: width, height: height)
+            } else {
+                GeometryReader { geo in
+                    bar(width: geo.size.width)
+                        .frame(height: geo.size.height)
                 }
+                .frame(height: height)
+                .frame(maxWidth: .infinity)
             }
-            .frame(height: geo.size.height)
         }
-        .frame(width: width, height: Metric.barHeight + Metric.paceTickOverhang * 2)
-        .frame(maxWidth: width == nil ? .infinity : nil)
         .accessibilityHidden(true)
+    }
+
+    private func bar(width w: CGFloat) -> some View {
+        let fraction = max(0, min(1, (remaining ?? 0) / 100))
+        return ZStack(alignment: .leading) {
+            Capsule().fill(Palette.track).frame(height: Metric.barHeight)
+            Capsule()
+                .fill(QuotaLevel(remaining: remaining).fill(accent: accent))
+                .frame(width: fraction > 0 ? max(Metric.barHeight, w * fraction) : 0, height: Metric.barHeight)
+            if let elapsed = pace {
+                let x = w * (1 - elapsed)
+                Capsule()
+                    .fill(Palette.paceTick)
+                    .frame(width: Metric.paceTickWidth, height: Metric.barHeight + Metric.paceTickOverhang * 2)
+                    .offset(x: min(max(0, x - Metric.paceTickWidth / 2), w - Metric.paceTickWidth))
+            }
+        }
     }
 }
 
@@ -144,9 +156,21 @@ struct RowOrStack: Layout {
     var spacing: CGFloat = Space.xs
     var maxRow: CGFloat? = nil
 
+    struct Cache {
+        var idealSizes: [CGSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(idealSizes: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.idealSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
     /// Empty children (e.g. a badge stack with no badges) take no space or gap.
-    private func visible(_ subviews: Subviews) -> [LayoutSubview] {
-        subviews.filter { $0.sizeThatFits(.unspecified).width > 0 }
+    private func visible(_ subviews: Subviews, idealSizes: [CGSize]) -> [(LayoutSubview, CGSize)] {
+        zip(subviews, idealSizes).filter { $0.1.width > 0 }
     }
 
     private func rowWidth(_ ideal: [CGSize]) -> CGFloat {
@@ -157,27 +181,27 @@ struct RowOrStack: Layout {
         rowWidth(ideal) <= min(width ?? .infinity, maxRow ?? .infinity)
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let views = visible(subviews)
-        let ideal = views.map { $0.sizeThatFits(.unspecified) }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let items = visible(subviews, idealSizes: cache.idealSizes)
+        let ideal = items.map(\.1)
         if fitsRow(ideal, width: proposal.width) {
             return CGSize(width: rowWidth(ideal), height: ideal.map(\.height).max() ?? 0)
         }
-        let sizes = views.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
+        let sizes = items.map { $0.0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
         return CGSize(width: sizes.map(\.width).max() ?? 0,
                       height: sizes.map(\.height).reduce(0, +) + Space.xxs * CGFloat(max(0, sizes.count - 1)))
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for view in subviews where view.sizeThatFits(.unspecified).width <= 0 {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        for (view, size) in zip(subviews, cache.idealSizes) where size.width <= 0 {
             view.place(at: bounds.origin, proposal: .zero)
         }
-        let views = visible(subviews)
-        let ideal = views.map { $0.sizeThatFits(.unspecified) }
+        let items = visible(subviews, idealSizes: cache.idealSizes)
+        let ideal = items.map(\.1)
         if fitsRow(ideal, width: bounds.width) {
             let rowHeight = ideal.map(\.height).max() ?? 0
             var x = alignment == .trailing ? bounds.maxX - rowWidth(ideal) : bounds.minX
-            for (view, size) in zip(views, ideal) {
+            for (view, size) in items {
                 view.place(at: CGPoint(x: x, y: bounds.minY + (rowHeight - size.height) / 2),
                            proposal: ProposedViewSize(size))
                 x += size.width + spacing
@@ -185,7 +209,7 @@ struct RowOrStack: Layout {
             return
         }
         var y = bounds.minY
-        for view in views {
+        for (view, _) in items {
             let size = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
             let x = alignment == .trailing ? bounds.maxX - size.width : bounds.minX
             view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: bounds.width, height: size.height))
@@ -232,8 +256,19 @@ enum Fmt {
 
     /// "14:05" when on `now`'s calendar day, else "7 Nov 11:02".
     static func when(_ date: Date, now: Date, tz: TimeZone) -> String {
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
-        return cal.isDate(date, inSameDayAs: now) ? clock(date, tz: tz) : dayTime(date, tz: tz)
+        calendar(for: tz).isDate(date, inSameDayAs: now) ? clock(date, tz: tz) : dayTime(date, tz: tz)
+    }
+
+    private static let calendars = Mutex<[String: Calendar]>([:])
+
+    private static func calendar(for tz: TimeZone) -> Calendar {
+        calendars.withLock { cache in
+            if let existing = cache[tz.identifier] { return existing }
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = tz
+            cache[tz.identifier] = cal
+            return cal
+        }
     }
 
     /// DateFormatter is costly to create and these run per row on every body pass: cache one per (format, zone).

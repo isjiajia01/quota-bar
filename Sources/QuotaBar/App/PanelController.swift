@@ -59,6 +59,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.panel = panel
         self.hosting = hosting
 
+        // Lay out once before placing so BoundedScroll measures content height before the window appears.
+        hosting.layoutSubtreeIfNeeded()
         fitAndPlace()
         // Tooltips and keyboard focus need an active app, as with the system menu-bar extras.
         NSApp.activate()
@@ -110,7 +112,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         let x = min(max(anchor.midX - size.width / 2, visible.minX + inset), visible.maxX - size.width - inset)
         let top = min(anchor.minY - Metric.panelMenuBarGap, visible.maxY)
         let height = min(size.height, top - visible.minY - inset)
-        panel.setFrame(NSRect(x: x, y: top - height, width: size.width, height: height), display: true)
+        let target = NSRect(x: x, y: top - height, width: size.width, height: height)
+        guard panel.frame != target else { return }
+        panel.setFrame(target, display: true)
         panel.invalidateShadow()
     }
 

@@ -22,7 +22,7 @@ enum BrowserOpener {
         let log = Logger(subsystem: "page.isjia.quotabar", category: "opener")
         let found = NSWorkspace.shared.urlForApplication(withBundleIdentifier: webAppBundleIdentifier)
         log.notice("open: webApp=\(found?.path ?? "nil", privacy: .public)")
-        if let webApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: webAppBundleIdentifier) {
+        if let webApp = found {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = true
             NSWorkspace.shared.openApplication(at: webApp, configuration: configuration) { _, _ in }

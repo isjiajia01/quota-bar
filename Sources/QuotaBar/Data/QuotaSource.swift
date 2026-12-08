@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import Security
+import Synchronization
 
 /// Data source boundary: one fetch per call, no scheduling policy.
 protocol QuotaSource: Sendable {
@@ -41,31 +42,49 @@ struct LiveQuotaSource: QuotaSource {
     var endpoint: URL = LiveQuotaSource.endpoint
     var timeout: TimeInterval = LiveQuotaSource.timeout
     var session: URLSession = .quotas
-    /// Injected in tests; the app reads the login Keychain.
+    /// Injected in tests; the app reads (and caches) from the login Keychain.
     var token: @Sendable () -> String? = MagpieToken.current
+    /// Called on HTTP 401/403 so a rotated Keychain token is picked up without restarting.
+    var invalidateToken: @Sendable () -> Void = MagpieToken.invalidate
 
     func fetch() async throws -> QuotaPayload {
         guard let bearer = token(), !bearer.isEmpty else { throw QuotaSourceError.noToken }
+        let (data, status) = try await send(bearer: bearer)
+        if status == 401 || status == 403 {
+            invalidateToken()
+            if let refreshed = token(), !refreshed.isEmpty, refreshed != bearer {
+                let (retryData, retryStatus) = try await send(bearer: refreshed)
+                if !(200..<300).contains(retryStatus) { throw QuotaSourceError.http(retryStatus) }
+                do { return try QuotaPayload.decode(retryData) } catch { throw QuotaSourceError.malformed }
+            }
+            throw QuotaSourceError.http(status)
+        }
+        if !(200..<300).contains(status) { throw QuotaSourceError.http(status) }
+        // The body never reaches a log: only its decode result or the issue kind leaves here.
+        do { return try QuotaPayload.decode(data) } catch { throw QuotaSourceError.malformed }
+    }
+
+    private func send(bearer: String) async throws -> (Data, Int) {
         var request = URLRequest(url: endpoint, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw QuotaSourceError.http(http.statusCode)
-        }
-        // The body never reaches a log: only its decode result or the issue kind leaves here.
-        do { return try QuotaPayload.decode(data) } catch { throw QuotaSourceError.malformed }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+        return (data, status)
     }
 }
 
-/// The Magpie bearer token, read from the login Keychain. Never a file, a default or a log line.
+/// The Magpie bearer token, read from the login Keychain and cached in memory to avoid
+/// periodic XPC round-trips to `securityd`. Never a file, a default or a log line.
 /// `QUOTABAR_TOKEN` exists for a development run only.
 enum MagpieToken {
     static let service = "magpie-quota"
     static let account = "quota-bar"
+    private static let cached = Mutex<String?>(nil)
 
     static func current() -> String? {
         if let env = ProcessInfo.processInfo.environment["QUOTABAR_TOKEN"], !env.isEmpty { return env }
+        if let hit = cached.withLock({ $0 }) { return hit }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -78,7 +97,12 @@ enum MagpieToken {
               let data = item as? Data,
               let token = String(data: data, encoding: .utf8),
               !token.isEmpty else { return nil }
+        cached.withLock { $0 = token }
         return token
+    }
+
+    static func invalidate() {
+        cached.withLock { $0 = nil }
     }
 }
 

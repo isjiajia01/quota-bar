@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Wire format of `GET /v1/magpie/quotas`. Unknown keys are ignored by `Decodable`.
 /// Only the fields the panel renders are decoded; nested `holds`/`resetsUsed`
@@ -100,7 +101,9 @@ struct ResetCredits: Decodable, Sendable, Equatable {
 }
 
 extension QuotaPayload {
+    private static let decoder = Mutex(JSONDecoder())
+
     static func decode(_ data: Data) throws -> QuotaPayload {
-        try JSONDecoder().decode(QuotaPayload.self, from: data)
+        try decoder.withLock { try $0.decode(QuotaPayload.self, from: data) }
     }
 }

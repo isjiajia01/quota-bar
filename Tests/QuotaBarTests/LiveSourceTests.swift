@@ -172,6 +172,31 @@ private let oneAccountJSON = #"""
             #expect(TransportIssue(error) == .malformed)
         }
     }
+
+    @Test func unauthorizedInvalidatesCachedTokenAndRetriesOnce() async throws {
+        let url = StubGateway.url("auth-retry")
+        StubURLProtocol.install(for: url) { request in
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer fresh-token" {
+                return .json(oneAccountJSON)
+            }
+            return StubURLProtocol.Reply(status: 401, body: Data("{}".utf8))
+        }
+        defer { StubURLProtocol.uninstall(url) }
+
+        let tokenState = HeaderBox()
+        tokenState.value = "stale-token"
+        let source = LiveQuotaSource(
+            endpoint: url,
+            timeout: 2,
+            session: StubGateway.session(),
+            token: { tokenState.value },
+            invalidateToken: { tokenState.value = "fresh-token" }
+        )
+
+        let payload = try await source.fetch()
+        #expect(payload.data.count == 1)
+        #expect(StubURLProtocol.requestCount(url) == 2)
+    }
 }
 
 @MainActor @Suite struct QuotaStoreTests {
